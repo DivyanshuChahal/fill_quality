@@ -55,22 +55,15 @@ OUT_DIR = "fill_quality_pngs"
 # "linear" = normal y-axis, like Dune
 Y_AXIS = "nines"
 
-# the two dotted lines per pair (bps). must be values that exist in the query's bps array
+# the dotted lines per pair (bps), as many as you like. Each value must exist in the query's bps array.
+# Each one also gets its own column in the tables.
 MARKERS = {
-    "SOL/USDC":   (3, 5),
-    "SOL/USDT":   (3, 5),
-    "SOL/USD1":   (3, 5),
-    "BONK/USDC":  (20, 30),
-    "HYPE/USDC":  (5, 10),
-    "PENGU/USDC": (10, 15),
-    "PUMP/USDC":  (10, 15),
-    "TRUMP/USDC": (10, 15),
-    "ZEC/USDC":   (10, 15),
-    "USD1/USDC":  (0.9, 1),
-    "USDC/USDT":  (0.2, 0.3),
+    "SOL/USDC":  (3, 3.5, 4, 5),
+    "SOL/USDT":  (3, 3.5, 4, 5),
+    "USDC/USDT": (0.2, 0.3),
 }
 
-# x-axis shows -(X_ZOOM x bigger marker) -> +(X_ZOOM x bigger marker),
+# x-axis shows -(X_ZOOM x biggest marker) -> +(X_ZOOM x biggest marker),
 # cut to the bps range the query has (right now -10 to 50)
 X_ZOOM = 2.0
 
@@ -178,22 +171,32 @@ def usd_text(v):
     return f"${v:,.0f}"
 
 
+def bps_list(markers):
+    """(3, 3.5, 4, 5) -> '3, 3.5, 4 and 5'"""
+    s = [f"{m:g}" for m in markers]
+    return s[0] if len(s) == 1 else ", ".join(s[:-1]) + " and " + s[-1]
+
+
 def draw_table(tb, heading, first_col, rows, levels, k1, style, key, bracket, foot):
     """One table: venue (bracket) + value at each level. Sorted best -> worst at the first dotted line."""
     rows = sorted(rows, key=lambda L: tuple(-np.nan_to_num(L[key][i], nan=-1) for i in range(k1, len(levels))))
     n = len(rows)
     step = min(0.075, 0.86 / (n + 1))
     y0 = 0.93
-    cols = (0.61, 0.80, 0.99) if len(levels) == 3 else (0.79, 0.99)
+    # one column per level, right-aligned, packed against the right edge
+    nl = len(levels)
+    col_w = 0.20 if nl <= 2 else 0.19 if nl == 3 else min(0.15, 0.52 / (nl - 1))
+    cols = [0.99 - col_w * (nl - 1 - i) for i in range(nl)]
+    head_fs = 13 if nl <= 2 else 12.5 if nl == 3 else 12
+    name_max = 20 if nl <= 2 else 14
     tb.text(0.02, 1.0, heading, fontsize=15, fontweight="bold", va="center", color="#222222", transform=tb.transAxes)
     tb.text(0.02, y0, first_col, fontsize=13, fontweight="bold", va="center", transform=tb.transAxes)
     for cx, m in zip(cols, levels):
-        tb.text(cx, y0, f"≤ {m:g} bps", fontsize=12.5 if len(levels) == 3 else 13, fontweight="bold", ha="right", va="center",
+        tb.text(cx, y0, f"≤ {m:g} bps", fontsize=head_fs, fontweight="bold", ha="right", va="center",
                 transform=tb.transAxes)
     tb.plot([0.0, 1.0], [y0 - step * 0.55] * 2, color="#333333", lw=1.2, transform=tb.transAxes, clip_on=False)
 
     best = [np.nanmax([L[key][i] for L in rows]) for i in range(len(levels))]
-    name_max = 14 if len(levels) == 3 else 20
     for r, L in enumerate(rows):
         yy = y0 - step * (r + 1)
         c, mk = style[L["venue"]]
@@ -211,9 +214,41 @@ def draw_table(tb, heading, first_col, rows, levels, k1, style, key, bracket, fo
 
 
 # ----------------------------- chart ----------------------------------
+def draw_marker_lines(ax, markers):
+    """Dotted line + label at each marker.
+    2 markers: '3 bps' left of the first line, '5 bps' right of the second (as before).
+    3+ markers: centred labels '3', '3.5', '4', '5 bps'; a label that would touch its neighbour moves up a row."""
+    markers = sorted(markers)
+    for m in markers:
+        ax.axvline(m, color="#222222", ls=(0, (1.5, 2.5)), lw=1.8, zorder=2)
+
+    def label(text, m, dx, dy, ha):
+        return ax.annotate(text, xy=(m, 1.0), xycoords=ax.get_xaxis_transform(),
+                           xytext=(dx, dy), textcoords="offset points", ha=ha, va="bottom",
+                           fontsize=14, fontweight="bold", color="#222222")
+
+    if len(markers) <= 2:
+        for i, m in enumerate(markers):
+            label(f"{m:g} bps", m, -5, 6, "right") if i == 0 else label(f"{m:g} bps", m, 5, 6, "left")
+        return
+
+    renderer = ax.figure.canvas.get_renderer()
+    row_end = {}                               # row -> right edge (pixels) of the last label on that row
+    for i, m in enumerate(markers):
+        text = f"{m:g} bps" if i == len(markers) - 1 else f"{m:g}"
+        row = 0
+        while True:
+            t = label(text, m, 0, 6 + 21 * row, "center")
+            bb = t.get_window_extent(renderer)
+            if row not in row_end or bb.x0 > row_end[row] + 6:
+                row_end[row] = bb.x1
+                break
+            t.remove()
+            row += 1
+
+
 def draw_chart(ax, lines, ykey, vkey, levels, k1, markers, x_min, x_max, style, ylabel):
     """One curve per venue. ykey = which curve (fills or volume), vkey = its values at each level."""
-    m1, m2 = markers
     view = np.concatenate([L[ykey][(L["x"] >= x_min - 1e-9) & (L["x"] <= x_max + 1e-9)] for L in lines])
     view = view[~np.isnan(view)]
     lo = max(view.min(), 0.005)                             # below 0.5% is too few fills to matter
@@ -269,13 +304,7 @@ def draw_chart(ax, lines, ykey, vkey, levels, k1, markers, x_min, x_max, style, 
         ax.plot(L["x"], plot_y(L[ykey]), color=c, lw=2.4, marker=mk, ms=5, alpha=0.95, zorder=3)
 
     # ---- dotted lines at your bps levels (+ dots where each venue crosses every level) ----
-    for m in (m1, m2):
-        ax.axvline(m, color="#222222", ls=(0, (1.5, 2.5)), lw=1.8, zorder=2)
-        left = m == m1                                   # first label sits left of its line, second sits right
-        ax.annotate(f"{m:g} bps", xy=(m, 1.0), xycoords=ax.get_xaxis_transform(),
-                    xytext=(-5 if left else 5, 6), textcoords="offset points",
-                    ha="right" if left else "left", va="bottom",
-                    fontsize=14, fontweight="bold", color="#222222")
+    draw_marker_lines(ax, markers)
     for i, m in enumerate(levels):
         for L in lines:
             val = L[vkey][i]
@@ -295,11 +324,11 @@ def draw_chart(ax, lines, ykey, vkey, levels, k1, markers, x_min, x_max, style, 
 
 
 def plot_pair(pair, d, markers, style, ran_at):
-    m1, m2 = markers
+    markers = tuple(sorted(markers))
     x_max = min(50.0, X_ZOOM * max(markers))
     x_min = max(float(d["bps_threshold"].min()), -x_max)     # same distance on the negative side, if data goes that far
-    levels = ([0.0] if ZERO_COLUMN and x_min < 0 else []) + [m1, m2]
-    k1 = levels.index(m1)
+    levels = ([0.0] if ZERO_COLUMN and x_min < 0 else []) + list(markers)
+    k1 = levels.index(markers[0])
 
     # one entry per venue: x, fills curve, volume curve, totals, value at each level
     lines = []
@@ -316,9 +345,11 @@ def plot_pair(pair, d, markers, style, ran_at):
 
     # layout: one row per view -> [table | chart]. Row 1 = fills, row 2 = volume.
     # wspace leaves a clear gap so the table never touches the chart's y-axis labels.
+    # more columns in the table -> give the table a bit more width
     nrows = 2 if has_vol else 1
+    table_w = 1.45 if len(levels) <= 3 else 1.45 + 0.17 * (len(levels) - 3)
     fig = plt.figure(figsize=(22, 9.8 * nrows), dpi=150)
-    gs = fig.add_gridspec(nrows, 2, width_ratios=[1.45, 2.4], wspace=0.17, hspace=0.26, left=0.01, right=0.99,
+    gs = fig.add_gridspec(nrows, 2, width_ratios=[table_w, 2.4], wspace=0.17, hspace=0.26, left=0.01, right=0.99,
                           top=0.92 if nrows == 2 else 0.86, bottom=0.05 if nrows == 2 else 0.09)
     zero_note = "\n≤ 0 bps = got Binance price or better" if 0.0 in levels else ""
 
@@ -422,7 +453,7 @@ def slack_send(payload, what):
     return False
 
 
-def post_to_slack(charts, ran_at, skipped):
+def post_to_slack(charts, ran_at):
     """charts = list of (pair, markers, image_url). Header message first, then one message per chart."""
     title = f"Fill quality vs Binance ({WINDOW_LABEL})"
     header = {"text": title, "blocks": [
@@ -438,19 +469,15 @@ def post_to_slack(charts, ran_at, skipped):
         raise RuntimeError("Slack header post failed, so the charts were not sent.")
 
     failed = []
-    for pair, (m1, m2), url in charts:
+    for pair, markers, url in charts:
         time.sleep(1.2)                    # webhooks allow about 1 message per second
         msg = {"text": f"{title}: {pair}", "blocks": [
             {"type": "image", "image_url": url, "alt_text": f"{pair} fill quality curve",
-             "title": {"type": "plain_text", "text": f"{pair}  ·  dotted lines at {m1:g} and {m2:g} bps"}}]}
+             "title": {"type": "plain_text", "text": f"{pair}  ·  dotted lines at {bps_list(markers)} bps"}}]}
         if slack_send(msg, pair):
             print(f"  posted {pair}")
         else:
             failed.append(pair)
-
-    if skipped:
-        time.sleep(1.2)
-        slack_send({"text": "Not shown: " + ", ".join(skipped)}, "not-shown note")
 
     print(f"posted {len(charts) - len(failed)} of {len(charts)} charts to Slack")
     if failed:
@@ -468,18 +495,19 @@ def main():
     venues = sorted(df["venue"].unique())
     style = {v: (PALETTE[i % len(PALETTE)], SHAPES[i % len(SHAPES)]) for i, v in enumerate(venues)}
 
-    saved, skipped = [], []
+    saved = []
     for pair, markers in MARKERS.items():
         d = df[df["pair"] == pair]
         if d.empty:
-            print(f"skip {pair}: no rows (no venue passed the n_fills filter?)")
-            skipped.append(f"{pair} (no data)")
+            print(f"skip {pair}: no rows (no venue passed the n_fills filter?)")   # log only, nothing sent to Slack
             continue
         saved.append((pair, markers, plot_pair(pair, d, markers, style, ran_at)))
 
     extra = sorted(set(df["pair"]) - set(MARKERS))
     if extra:
         print(f"not charted (no dotted-line levels set in MARKERS): {extra}")
+    if not saved:
+        raise SystemExit("No pair had data, so nothing was drawn or posted.")
 
     if not SLACK_WEBHOOK_URL:
         print(f"SLACK_WEBHOOK_FILL_QUALITY is empty, so charts are only saved in {OUT_DIR}/")
@@ -493,7 +521,7 @@ def main():
         raise RuntimeError(f"Slack could not open the image link {charts[0][2]}\n"
                            f"-> This happens when {CHART_REPO} is private. Make it public, or set "
                            "CHART_REPO to a public repo (plus CHART_REPO_TOKEN that can push to it).")
-    post_to_slack(charts, ran_at, skipped)
+    post_to_slack(charts, ran_at)
 
 
 if __name__ == "__main__":
